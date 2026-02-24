@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Uniform Measurement MVP</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f4f6f9;
+            color: #333;
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 20px;
+        }
+        h1 {
+            color: #2c3e50;
+            text-align: center;
+        }
+        .card {
+            background-color: white;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+            margin-bottom: 20px;
+        }
+        .step {
+            margin-bottom: 15px;
+        }
+        button {
+            background-color: #3498db;
+            color: white;
+            border: none;
+            padding: 10px 15px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 16px;
+            transition: background 0.3s;
+        }
+        button:disabled {
+            background-color: #95a5a6;
+            cursor: not-allowed;
+        }
+        button:hover:not(:disabled) {
+            background-color: #2980b9;
+        }
+        input[type="file"] {
+            margin-bottom: 10px;
+        }
+        #status-box {
+            padding: 15px;
+            border-radius: 4px;
+            background-color: #ecf0f1;
+            font-family: monospace;
+            white-space: pre-wrap;
+            min-height: 100px;
+        }
+        #results-box {
+            display: none;
+            margin-top: 20px;
+            background-color: #dff0d8;
+            border: 1px solid #d6e9c6;
+            color: #3c763d;
+            padding: 15px;
+            border-radius: 4px;
+        }
+        .status-Badge {
+            display: inline-block;
+            padding: 5px 10px;
+            border-radius: 12px;
+            font-size: 12px;
+            font-weight: bold;
+            color: white;
+            background-color: #f39c12; /* Pending / Processing */
+        }
+        .status-Badge.COMPLETED {
+            background-color: #27ae60;
+        }
+        .status-Badge.FAILED {
+            background-color: #c0392b;
+        }
+        
+    </style>
+</head>
+<body>
+
+    <h1>👔 AI Uniform Measurement</h1>
+    
+    <div class="card">
+        <h3>Upload Image for Measurement</h3>
+        <p>This mimics the "Async Flow" via presigned URL + WebSockets.</p>
+        
+        <div class="step">
+            <input type="file" id="imageInput" accept="image/*">
+        </div>
+        
+        <div class="step">
+            <button id="uploadBtn">Upload & Start Job</button>
+        </div>
+    </div>
+
+    <div class="card">
+        <h3>Job Status <span id="badge" class="status-Badge" style="display:none;">PENDING</span></h3>
+        <div id="status-box">Ready. Waiting for upload...</div>
+        
+        <div id="results-box">
+            <h4>Measurements Ready!</h4>
+            <ul id="measurement-list"></ul>
+        </div>
+    </div>
+
+    <script>
+        const uploadBtn = document.getElementById('uploadBtn');
+        const imageInput = document.getElementById('imageInput');
+        const statusBox = document.getElementById('status-box');
+        const resultsBox = document.getElementById('results-box');
+        const measurementList = document.getElementById('measurement-list');
+        const badge = document.getElementById('badge');
+
+        function appendStatus(msg) {
+            const time = new Date().toLocaleTimeString();
+            statusBox.innerHTML += `\n[${time}] ${msg}`;
+            statusBox.scrollTop = statusBox.scrollHeight;
+        }
+
+        uploadBtn.addEventListener('click', async () => {
+            const file = imageInput.files[0];
+            if (!file) {
+                alert("Please select an image first!");
+                return;
+            }
+
+            uploadBtn.disabled = true;
+            statusBox.innerHTML = "Starting process...";
+            resultsBox.style.display = 'none';
+            badge.style.display = 'inline-block';
+            badge.className = 'status-Badge';
+            badge.innerText = 'UPLOADING';
+
+            try {
+                // 1. Get Fake "Presigned URL"
+                appendStatus("Requesting upload URL...");
+                const urlRes = await fetch('/upload-url');
+                const urlData = await urlRes.json();
+                const uploadUrl = urlData.upload_url;
+                appendStatus(`Got upload URL: ${uploadUrl}`);
+
+                // 2. Direct Upload bypassing main memory overload
+                appendStatus("Uploading file directly to storage...");
+                const formData = new FormData();
+                formData.append('file', file);
+                
+                const uploadRes = await fetch(uploadUrl, {
+                    method: 'POST',
+                    body: formData
+                });
+                const uploadResult = await uploadRes.json();
+                appendStatus("File uploaded successfully.");
+
+                // 3. Trigger Job
+                appendStatus("Triggering background Worker Job...");
+                const jobRes = await fetch(`/jobs?file_path=${encodeURIComponent(uploadResult.file_path)}`, {
+                    method: 'POST'
+                });
+                const jobData = await jobRes.json();
+                const jobId = jobData.job_id;
+                appendStatus(`Job created with ID: ${jobId}`);
+                badge.innerText = 'PENDING';
+
+                // 4. Connect WebSocket for Realtime Notification
+                connectWebSocket(jobId);
+
+            } catch (error) {
+                appendStatus(`Error: ${error.message}`);
+                badge.className = 'status-Badge FAILED';
+                badge.innerText = 'FAILED';
+                uploadBtn.disabled = false;
+            }
+        });
+
+        function connectWebSocket(jobId) {
+            appendStatus("Connecting directly to WebSocket for status...");
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const ws = new WebSocket(`${protocol}//${window.location.host}/ws/${jobId}`);
+
+            ws.onopen = () => {
+                appendStatus("WebSocket Connected! Waiting for background worker...");
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                appendStatus(`Worker Update: ${data.status}`);
+                
+                badge.innerText = data.status;
+                if (data.status === 'COMPLETED') {
+                    badge.className = 'status-Badge COMPLETED';
+                    showResults(data.results);
+                    ws.close();
+                    uploadBtn.disabled = false;
+                } else if (data.status === 'FAILED') {
+                     badge.className = 'status-Badge FAILED';
+                     appendStatus(`Job Failed: ${data.error}`);
+                     ws.close();
+                     uploadBtn.disabled = false;
+                } else {
+                     badge.className = 'status-Badge';
+                }
+            };
+
+            ws.onerror = (error) => {
+                appendStatus("WebSocket Error.");
+                uploadBtn.disabled = false;
+            };
+            
+            ws.onclose = () => {
+                appendStatus("WebSocket Disconnected.");
+            }
+        }
+
+        function showResults(results) {
+            resultsBox.style.display = 'block';
+            measurementList.innerHTML = '';
+            for (const [key, value] of Object.entries(results)) {
+                const li = document.createElement('li');
+                li.innerHTML = `<strong>${key.replace(/_/g, ' ').toUpperCase()}:</strong> ${value}`;
+                measurementList.appendChild(li);
+            }
+        }
+    </script>
+</body>
+</html>
